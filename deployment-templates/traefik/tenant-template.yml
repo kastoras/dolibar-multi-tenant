@@ -1,0 +1,75 @@
+# =============================================================================
+# Traefik dynamic configuration template — one file per Dolibarr tenant.
+#
+# HOW TO USE:
+#   1. Copy this file to your Traefik dynamic config directory
+#      (the directory specified in traefik.yml under providers.file.directory).
+#   2. Replace all placeholder values marked with <ANGLE_BRACKETS>.
+#   3. Traefik watches the directory and reloads automatically — no restart needed.
+#
+# SECURITY — THE STRIP-THEN-SET PATTERN IS MANDATORY:
+#   The "strip-headers" middleware clears any X-Tenant-* headers the client
+#   sends. The "inject-headers" middleware then sets the real tenant values.
+#   Both middlewares MUST be listed in the router (strip before inject).
+#   Do NOT remove the strip middleware.
+#
+# NAMING CONVENTION:
+#   Replace "tenant1" throughout this file with a slug for your client,
+#   e.g. "acme", "clientname", etc.
+# =============================================================================
+
+http:
+
+  routers:
+    tenant1:
+      rule: "Host(`<TENANT_DOMAIN>`)"        # e.g. client-acme.example.com
+      entrypoints:
+        - websecure                           # HTTPS entrypoint (port 443)
+      tls:
+        certResolver: letsencrypt            # your cert resolver name in traefik.yml
+      # Strip must come before inject so client-supplied headers are cleared first
+      middlewares:
+        - tenant1-strip-headers
+        - tenant1-inject-headers
+      service: dolibarr-backend
+
+  middlewares:
+
+    # ── Step 1: Clear any X-Tenant-* headers the client might send ───────────
+    tenant1-strip-headers:
+      headers:
+        customRequestHeaders:
+          X-Tenant-DB-Host:            ""
+          X-Tenant-DB-Port:            ""
+          X-Tenant-DB-Name:            ""
+          X-Tenant-DB-User:            ""
+          X-Tenant-DB-Password:        ""
+          X-Tenant-DB-Password-File:   ""
+          X-Tenant-DB-Type:            ""
+          X-Tenant-Documents-Path:     ""
+          X-Tenant-URL-Root:           ""
+          X-Tenant-Instance-Unique-Id: ""
+
+    # ── Step 2: Inject real tenant values ────────────────────────────────────
+    tenant1-inject-headers:
+      headers:
+        customRequestHeaders:
+          X-Tenant-DB-Host:            "mariadb"
+          X-Tenant-DB-Port:            "3306"
+          X-Tenant-DB-Name:            "<TENANT_DB_NAME>"        # e.g. client_acme
+          X-Tenant-DB-User:            "<TENANT_DB_USER>"        # e.g. client_acme
+          X-Tenant-DB-Type:            "mysqli"
+          # Prefer a secret file path over an inline password:
+          X-Tenant-DB-Password-File:   "/run/secrets/<TENANT_SECRET_NAME>"
+          # Fallback (less secure): X-Tenant-DB-Password: "<PASSWORD>"
+          X-Tenant-Documents-Path:     "/var/www/documents/<TENANT_SLUG>"
+          X-Tenant-URL-Root:           "https://<TENANT_DOMAIN>"
+          # Stable ID — generate with: openssl rand -hex 16
+          # NEVER change after the tenant's first login.
+          X-Tenant-Instance-Unique-Id: "<TENANT_INSTANCE_ID>"
+
+  services:
+    dolibarr-backend:
+      loadBalancer:
+        servers:
+          - url: "http://dolibarr:80"        # container name and port inside Docker network

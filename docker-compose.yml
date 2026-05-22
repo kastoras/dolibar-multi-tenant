@@ -1,0 +1,73 @@
+services:
+
+  dolibarr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        DOLI_VERSION: ${DOLI_VERSION:-23.0.2}
+        PHP_VERSION:  ${PHP_VERSION:-php8.2}
+    image: ${IMAGE_REPO:-myrepo}/dolibarr-multi-tenant:${DOLI_VERSION:-23.0.2}
+    restart: unless-stopped
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    ports:
+      - "${DOLI_HOST_PORT:-8080}:80"
+    volumes:
+      # Bind mount: host path is configurable for easy backup.
+      # Each tenant gets a subdirectory: /var/www/documents/<tenant>/
+      - ${DOCUMENTS_HOST_PATH:-./data/documents}:/var/www/documents
+      # Named volume for custom modules (shared across all tenants)
+      - dolibarr-custom:/var/www/html/custom
+    environment:
+      # These DOLI_* values are used by docker-run.sh on first boot to
+      # initialise the default tenant's database schema. After first boot,
+      # per-request config comes from reverse-proxy X-Tenant-* headers.
+      DOLI_DB_HOST:            "${DOLI_DB_HOST:-mariadb}"
+      DOLI_DB_HOST_PORT:       "${DOLI_DB_HOST_PORT:-3306}"
+      DOLI_DB_NAME:            "${DOLI_DB_NAME:-dolibarr}"
+      DOLI_DB_USER:            "${DOLI_DB_USER:-dolibarr}"
+      DOLI_DB_PASSWORD:        "${DOLI_DB_PASSWORD:-changeme}"
+      DOLI_URL_ROOT:           "${DOLI_URL_ROOT:-http://localhost:8080}"
+      DOLI_DATA_ROOT:          "/var/www/documents"
+      DOLI_INSTANCE_UNIQUE_ID: "${DOLI_INSTANCE_UNIQUE_ID:-changeme-replace-with-openssl-rand-hex-16}"
+      DOLI_ADMIN_LOGIN:        "${DOLI_ADMIN_LOGIN:-admin}"
+      DOLI_ADMIN_PASSWORD:     "${DOLI_ADMIN_PASSWORD:-changeme}"
+      DOLI_INIT_DEMO:          "0"
+      DOLI_INSTALL_AUTO:       "1"
+    networks:
+      - doli-internal
+      - doli-proxy
+
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.4}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:-rootchangeme}"
+      MYSQL_DATABASE:      "${DOLI_DB_NAME:-dolibarr}"
+      MYSQL_USER:          "${DOLI_DB_USER:-dolibarr}"
+      MYSQL_PASSWORD:      "${DOLI_DB_PASSWORD:-changeme}"
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    networks:
+      - doli-internal
+
+networks:
+  # Internal network: only Dolibarr and MariaDB communicate here.
+  # MariaDB is never reachable from the proxy or the internet.
+  doli-internal:
+    internal: true
+  # Proxy-facing network: Dolibarr listens here for forwarded requests.
+  # In production, attach your Nginx/Traefik container to this network.
+  doli-proxy: {}
+
+volumes:
+  dolibarr-custom:
+  mariadb-data:

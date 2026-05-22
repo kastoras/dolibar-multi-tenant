@@ -1,0 +1,125 @@
+# =============================================================================
+# Dolibarr Multi-Tenant — Docker Swarm production stack
+# =============================================================================
+# Prerequisites (run once on the Swarm manager):
+#   printf 'your-db-password'    | docker secret create doli_db_password -
+#   printf 'your-admin-password' | docker secret create doli_admin_password -
+#   printf 'your-root-password'  | docker secret create mysql_root_password -
+#
+# Deploy / update:
+#   docker stack deploy -c docker-compose.prod.yml dolibarr
+#
+# Rolling image update:
+#   docker service update --image myorg/dolibarr-multi-tenant:NEW_VERSION dolibarr_dolibarr
+#
+# Remove stack (volumes are preserved):
+#   docker stack rm dolibarr
+# =============================================================================
+
+services:
+
+  dolibarr:
+    image: ${IMAGE_REPO:-myorg}/dolibarr-multi-tenant:${DOLIBARR_VERSION:-20.0.0}
+    ports:
+      - "${DOLI_HOST_PORT:-8080}:80"
+    volumes:
+      # Bind mount: absolute host path required in Swarm.
+      # Set DOCUMENTS_HOST_PATH in the environment or override at deploy time.
+      # Each tenant gets a subdirectory: <DOCUMENTS_HOST_PATH>/<tenant>/
+      - ${DOCUMENTS_HOST_PATH:-/srv/dolibarr/documents}:/var/www/documents
+      # Named volume for custom modules (shared across all tenants on this node)
+      - dolibarr-custom:/var/www/html/custom
+    environment:
+      DOLI_DB_HOST:            "${DOLI_DB_HOST:-mariadb}"
+      DOLI_DB_HOST_PORT:       "${DOLI_DB_HOST_PORT:-3306}"
+      DOLI_DB_NAME:            "${DOLI_DB_NAME:-dolibarr}"
+      DOLI_DB_USER:            "${DOLI_DB_USER:-dolibarr}"
+      # Password is read from the Docker secret file at runtime.
+      DOLI_DB_PASSWORD_FILE:   "/run/secrets/doli_db_password"
+      DOLI_URL_ROOT:           "${DOLI_URL_ROOT:-https://dolibarr.example.com}"
+      DOLI_DATA_ROOT:          "/var/www/documents"
+      DOLI_INSTANCE_UNIQUE_ID: "${DOLI_INSTANCE_UNIQUE_ID}"
+      DOLI_ADMIN_LOGIN:        "${DOLI_ADMIN_LOGIN:-admin}"
+      DOLI_ADMIN_PASSWORD_FILE: "/run/secrets/doli_admin_password"
+      DOLI_INIT_DEMO:          "0"
+      DOLI_INSTALL_AUTO:       "1"
+    secrets:
+      - doli_db_password
+      - doli_admin_password
+    networks:
+      - doli-internal
+      - doli-proxy
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 3
+      update_config:
+        order: start-first
+        failure_action: rollback
+      rollback_config:
+        order: stop-first
+
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.4}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    environment:
+      # Password is read from the Docker secret file at runtime.
+      MYSQL_ROOT_PASSWORD_FILE: "/run/secrets/mysql_root_password"
+      MYSQL_DATABASE:           "${DOLI_DB_NAME:-dolibarr}"
+      MYSQL_USER:               "${DOLI_DB_USER:-dolibarr}"
+      MYSQL_PASSWORD_FILE:      "/run/secrets/doli_db_password"
+    secrets:
+      - mysql_root_password
+      - doli_db_password
+    volumes:
+      # NOTE: Named volumes are node-local by default.
+      # For multi-node Swarm, either:
+      #   a) Pin mariadb to a specific node with a placement constraint, or
+      #   b) Replace with an NFS / shared-storage volume driver.
+      - mariadb-data:/var/lib/mysql
+    networks:
+      - doli-internal
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 3
+      update_config:
+        order: stop-first   # DB must stop before the new one starts
+        failure_action: rollback
+      rollback_config:
+        order: stop-first
+      placement:
+        constraints:
+          # Pin to a labelled node so the named volume is always accessible.
+          # Label the node with:  docker node update --label-add role=db <node>
+          - node.labels.role == db
+
+networks:
+  # Internal network: only Dolibarr and MariaDB communicate here.
+  doli-internal:
+    driver: overlay
+    internal: true
+  # Proxy-facing network: attach your Traefik/Nginx container to this network.
+  doli-proxy:
+    driver: overlay
+
+volumes:
+  dolibarr-custom:
+  mariadb-data:
+
+secrets:
+  doli_db_password:
+    external: true
+  doli_admin_password:
+    external: true
+  mysql_root_password:
+    external: true

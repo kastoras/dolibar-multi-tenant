@@ -1,0 +1,30 @@
+# Local environment — never commit real credentials
+.env
+
+# Local dev override compose file
+docker-compose.override.yml
+
+# Host-mounted documents directory
+data/
+
+# SSL/TLS certificates (may be generated locally for dev HTTPS)
+*.pem
+*.key
+*.crt
+*.csr
+
+# Backup files
+*.bak
+*.backup
+
+# Local Docker secrets directory (if storing secret files on disk for dev)
+secrets/
+
+# Editor and OS cruft
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+.claude
