@@ -4,7 +4,8 @@ IMAGE_REPO   ?= myorg
 IMAGE_TAG     = $(IMAGE_REPO)/dolibarr-multi-tenant:$(DOLI_VERSION)
 COMPOSE       = docker compose --env-file .env
 
-.PHONY: build push release up down restart logs shell db-shell clean help
+.PHONY: build push release network up down restart logs shell db-shell \
+        conf-writable conf-readonly clean help
 
 ## build      Build the image for a specific Dolibarr version (default: 23.0.2)
 ##            Usage: make build DOLI_VERSION=20.0.0
@@ -23,8 +24,15 @@ push:
 ## release    Build and push in one step
 release: build push
 
+## network    Create the shared WedBuddy network (idempotent, run automatically by `up`)
+##            Dolibarr joins it to reach the other WedBuddy stacks for webhooks.
+##            The umbrella project's `make network` creates the same network.
+network:
+	@docker network inspect wedbuddy-shared >/dev/null 2>&1 \
+	  || docker network create wedbuddy-shared
+
 ## up         Start all services (builds image if not present)
-up:
+up: network
 	$(COMPOSE) up -d --build
 
 ## down       Stop all services
@@ -49,6 +57,27 @@ db-shell:
 	  -u "$${DOLI_DB_USER:-dolibarr}" \
 	  -p"$${DOLI_DB_PASSWORD:-changeme}" \
 	  "$${DOLI_DB_NAME:-dolibarr}"
+
+## conf-writable    Make conf.php writable by www-data so the install wizard can run.
+##                  INSECURE: conf.php is the tenant isolation boundary — while it is
+##                  writable, a www-data file-write becomes cross-tenant DB access.
+##                  Run `make conf-readonly` as soon as the wizard has finished.
+conf-writable:
+	DOLI_CONF_WRITABLE=1 $(COMPOSE) up -d dolibarr
+	@echo "conf.php is now writable. Run the install wizard, then: make conf-readonly"
+
+## conf-readonly    Restore conf.php to read-only (the safe default state).
+##                  Also discards whatever the install wizard wrote, restoring the
+##                  multi-tenant conf.php.
+conf-readonly:
+	$(COMPOSE) up -d dolibarr
+	@echo "Waiting for the startup hook to reinstall conf.php..."
+	@for i in $$(seq 1 30); do \
+	  OWNER=$$($(COMPOSE) exec -T dolibarr stat -c '%U' /var/www/html/conf/conf.php 2>/dev/null || true); \
+	  if [ "$$OWNER" = "root" ]; then break; fi; \
+	  sleep 2; \
+	done
+	@$(COMPOSE) exec -T dolibarr ls -l /var/www/html/conf/conf.php
 
 ## clean      Stop services and DELETE all volumes (DESTRUCTIVE — wipes data)
 clean:

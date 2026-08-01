@@ -61,7 +61,7 @@ cp .env.example .env
 # 3. Create the documents directory on the host
 mkdir -p data/documents
 
-# 4. Build and start
+# 4. Build and start (creates the shared network first, if missing)
 make up
 
 # 5. Open Dolibarr in your browser
@@ -69,6 +69,14 @@ open http://localhost:8080
 ```
 
 On first start Dolibarr automatically installs using the `DOLI_*` env vars. Log in with `DOLI_ADMIN_LOGIN` / `DOLI_ADMIN_PASSWORD`.
+
+Dolibarr joins the external `wedbuddy-shared` Docker network so it can reach the other WedBuddy stacks (WordPress, n8n, images-api) for webhooks. `make up` creates that network if it does not exist, so this repo works standalone; the umbrella project's `make network` creates the same one. Running `docker compose up` directly requires it to exist already:
+
+```bash
+docker network create wedbuddy-shared
+```
+
+phpMyAdmin is included for local development at <http://127.0.0.1:8191>. It logs in as MariaDB `root` so it can see every tenant database, and is deliberately bound to loopback only — do not publish it or deploy it to production.
 
 ---
 
@@ -142,9 +150,21 @@ Key values to fill in:
 
 ### Step 5 — Install Dolibarr for this client
 
+The installer needs to write `conf.php`, which is read-only by default (see [Security notes](#security-notes)). Allow it temporarily:
+
+```bash
+make conf-writable
+```
+
 Visit `https://client-acme.example.com/install/` in a browser. The Dolibarr web installer uses the database credentials injected by the proxy headers to create the schema in `client_acme` database.
 
-Complete the wizard. Log in. Done.
+Complete the wizard, then restore the safe state immediately:
+
+```bash
+make conf-readonly
+```
+
+This also discards the static `conf.php` the wizard wrote, restoring the multi-tenant version. Log in. Done.
 
 ### Step 6 — Verify
 
@@ -268,6 +288,9 @@ For frequent tenant additions the inline approach is more practical. Restrict pe
 | Path traversal via secret file path | `readFromSecretFile()` only reads files under `/run/secrets/` — all other paths are rejected. |
 | Missing Instance Unique ID | `conf.php` returns HTTP 500 and refuses to serve if the ID is empty — prevents accidental shared encryption salts. |
 | MariaDB exposed to internet | MariaDB is on an `internal: true` Docker network — unreachable from outside the compose stack. |
+| Dolibarr's published port reachable directly | This bypasses the proxy's header strip step entirely, so it must be closed. **aaPanel's firewall UI cannot do this** — it writes `INPUT` rules, while Docker publishes ports by DNAT in `nat PREROUTING`, which never traverses `INPUT`. Use a `DOCKER-USER` rule; see the header of [`docker-compose.aapanel.yml`](deployment-templates/docker-swarm/docker-compose.aapanel.yml). |
+| `conf.php` rewritten from the web tier | `conf.php` is the tenant boundary, so it is `440 root:www-data` — the web user cannot write it. Set `DOLI_CONF_WRITABLE=1` (via `make conf-writable`) only while running the install wizard, and revert with `make conf-readonly`. |
+| Tenant admin uses webhooks for SSRF | `$dolibarr_allow_localurl_for_webhooks` turns Dolibarr's SSRF guard **fully** off — the remaining metadata blocklist does not cover `169.254.169.254`. It defaults to off and is granted per tenant via `X-Tenant-Allow-Local-Webhooks`, never globally. |
 | `.env` committed to git | `.env` is in `.gitignore`. Commit only `.env.example`. |
 
 ---
@@ -303,4 +326,7 @@ See [.env.example](.env.example) for the full list with descriptions.
 | `DOLI_DB_*` | Default tenant DB credentials (used on first boot and as dev fallback) |
 | `DOLI_INSTANCE_UNIQUE_ID` | Encryption salt — generate with `openssl rand -hex 16` |
 | `DOLI_ADMIN_LOGIN/PASSWORD` | First-boot admin credentials |
-| `MYSQL_ROOT_PASSWORD` | MariaDB root password |
+| `MYSQL_ROOT_PASSWORD` | MariaDB root password (also used by phpMyAdmin) |
+| `DOLI_CONF_WRITABLE` | `1` makes `conf.php` writable for the install wizard — insecure, revert to `0` |
+| `DOLI_ALLOW_LOCAL_WEBHOOKS` | `1` lets webhooks reach private-range hosts (dev only — disables the SSRF guard) |
+| `PHPMYADMIN_VERSION` / `PHPMYADMIN_HOST_PORT` | Local-dev phpMyAdmin image tag and loopback port |

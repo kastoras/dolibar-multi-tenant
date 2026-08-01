@@ -36,9 +36,17 @@ services:
       DOLI_ADMIN_PASSWORD:     "${DOLI_ADMIN_PASSWORD:-changeme}"
       DOLI_INIT_DEMO:          "0"
       DOLI_INSTALL_AUTO:       "1"
+      # Leave at 0. Set to 1 only while running the install wizard, via
+      # `make conf-writable`; see docker/before-starting.d/00-multi-tenant.sh.
+      DOLI_CONF_WRITABLE:      "${DOLI_CONF_WRITABLE:-0}"
+      # Local dev only: lets the Webhook module POST to sibling WedBuddy
+      # containers on wedbuddy-shared. Disables Dolibarr's SSRF guard for
+      # webhooks — never enable this for a production tenant. See docker/conf.php.
+      DOLI_ALLOW_LOCAL_WEBHOOKS: "1"
     networks:
       - doli-internal
       - doli-proxy
+      - wedbuddy-shared
 
   mariadb:
     image: mariadb:${MARIADB_VERSION:-11.4}
@@ -59,14 +67,44 @@ services:
     networks:
       - doli-internal
 
+  # Local development only — do not deploy this service to production.
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin:${PHPMYADMIN_VERSION:-5.2}
+    container_name: dolibarr-phpmyadmin
+    ports:
+      # Loopback-only: this logs in as root, so it must never be reachable
+      # from the LAN or the internet.
+      - "127.0.0.1:${PHPMYADMIN_HOST_PORT:-8191}:80"
+    environment:
+      PMA_HOST: mariadb
+      # Root, because a multi-tenant admin tool needs to see every tenant
+      # database — the per-stack DOLI_DB_USER only has rights on its own.
+      PMA_USER: "root"
+      PMA_PASSWORD: "${MYSQL_ROOT_PASSWORD:-rootchangeme}"
+      UPLOAD_LIMIT: 512M
+    depends_on:
+      - mariadb
+    restart: "no"
+    networks:
+      # doli-internal is how phpMyAdmin reaches MariaDB. doli-proxy is required
+      # as well: Docker cannot publish a host port for a container attached only
+      # to an `internal: true` network — the binding is silently dropped and the
+      # port never listens. Exposure is still limited by the 127.0.0.1 bind above.
+      - doli-internal
+      - doli-proxy
+
 networks:
-  # Internal network: only Dolibarr and MariaDB communicate here.
+  # Internal network: only Dolibarr, MariaDB and phpMyAdmin communicate here.
   # MariaDB is never reachable from the proxy or the internet.
   doli-internal:
     internal: true
   # Proxy-facing network: Dolibarr listens here for forwarded requests.
   # In production, attach your Nginx/Traefik container to this network.
   doli-proxy: {}
+  # Shared with the other WedBuddy stacks (WordPress, n8n, images-api) so
+  # Dolibarr can reach them for webhooks. Created by `make network`.
+  wedbuddy-shared:
+    external: true
 
 volumes:
   dolibarr-custom:

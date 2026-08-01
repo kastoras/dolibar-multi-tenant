@@ -129,3 +129,22 @@ $dolibarr_nocsrfcheck                 = '0';
 $dolibarr_main_restrict_ip            = '';
 $dolibarr_main_restrict_os_commands   = 'mysqldump, mysql, pg_dump, pgrestore';
 $dolibarr_cron_allow_cli              = '0';
+
+// =============================================================================
+// Per-tenant: allow the Webhook module to POST to private-range URLs
+// =============================================================================
+// Needed when webhook targets are sibling docker services (e.g. the WedBuddy
+// WordPress container), whose IPs Dolibarr's SSRF guard blocks by default.
+//
+// SECURITY: this is not a narrow "allow the docker network" switch. Dolibarr
+// maps a truthy value to $localurl = 2 in webhook/target_card.php and
+// core/triggers/interface_95_modWebhook_WebhookTriggers.class.php, and
+// isIPAllowed() (core/lib/geturl.lib.php) then skips BOTH the private-range and
+// the local-only checks. The only surviving filter is a four-entry metadata
+// blocklist that does NOT include 169.254.169.254 (AWS/GCP/Azure IMDS).
+//
+// Any tenant admin who can create a webhook target therefore gets a full SSRF
+// primitive against the host's internal network. Enable it only for tenants
+// that actually need it — never as a global default.
+$dolibarr_allow_localurl_for_webhooks =
+    tenantValue('ALLOW_LOCAL_WEBHOOKS', 'DOLI_ALLOW_LOCAL_WEBHOOKS', '0') === '1' ? 1 : 0;
