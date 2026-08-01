@@ -1,0 +1,182 @@
+# =============================================================================
+# Dolibarr Multi-Tenant — Docker Swarm stack for aaPanel reverse proxy
+# =============================================================================
+# This variant is for deployments where aaPanel's built-in Nginx runs on the
+# same server and acts as the reverse proxy. Dolibarr is exposed on a host
+# port that aaPanel Nginx proxies to. There is no doli-proxy overlay network.
+#
+# Prefer deployment-templates/nginx/domain-template.conf where you can: it
+# proxies to http://dolibarr:80 over a shared Docker network and never
+# publishes a host port, so the problem below does not arise. This variant
+# needs the published port only because aaPanel's Nginx runs on the host.
+#
+# =============================================================================
+# SECURITY — THE PUBLISHED PORT MUST NOT BE INTERNET-REACHABLE
+# =============================================================================
+# Dolibarr trusts the X-Tenant-* headers it is sent. Nginx is what strips
+# client-supplied ones (see the nginx template). Anyone who can reach the
+# published port directly therefore bypasses that strip step and can select any
+# tenant's database by sending their own headers. Closing this port is not
+# hardening — it is the other half of the tenant isolation boundary.
+#
+# aaPanel → Security → Firewall DOES NOT DO THIS. That UI writes firewalld/ufw
+# INPUT rules, while Docker publishes ports by DNAT in the nat PREROUTING chain
+# (DOCKER-INGRESS under Swarm ingress mode). Published ports never traverse
+# INPUT, so the panel rule has no effect and the port stays open to the world.
+#
+# Use Docker's own hook chain instead. With mode: host publishing (configured
+# below), filter on the external interface:
+#   iptables -I DOCKER-USER -i <ext-iface> -p tcp --dport 8080 -j DROP
+# Substitute your real interface (`ip route get 1.1.1.1` shows it) and port.
+#
+# DOCKER-USER is flushed when Docker restarts, so persist the rule —
+# `apt install iptables-persistent && netfilter-persistent save`, or a systemd
+# unit ordered After=docker.service.
+#
+# VERIFY from another host — this must time out, not return a page:
+#   curl -m 5 http://<server-ip>:8080/
+# And confirm the tenant domain still serves over HTTPS.
+# =============================================================================
+#
+# Prerequisites (run once on the Swarm manager node):
+#   printf 'your-db-password'    | docker secret create doli_db_password -
+#   printf 'your-admin-password' | docker secret create doli_admin_password -
+#   printf 'your-root-password'  | docker secret create mysql_root_password -
+#   docker node update --label-add role=db $(docker node ls -q)
+#
+# Per tenant, one secret holding that tenant's database password. The nginx
+# site config points at it via X-Tenant-DB-Password-File:
+#   printf 'tenant-db-password' | docker secret create client_acme_db_password -
+# Then add it to both secrets: blocks below and redeploy the stack.
+#
+# Create the documents directory on the host:
+#   mkdir -p /srv/dolibarr/documents
+#   chown 33:33 /srv/dolibarr/documents
+#
+# Deploy via Portainer (Git stack) or manually:
+#   docker stack deploy -c docker-compose.aapanel.yml dolibarr
+#
+# Rolling image update:
+#   docker service update --image myorg/dolibarr-multi-tenant:NEW_VERSION dolibarr_dolibarr
+#
+# Remove stack (volumes are preserved):
+#   docker stack rm dolibarr
+# =============================================================================
+
+services:
+
+  dolibarr:
+    image: ${IMAGE_REPO:-myorg}/dolibarr-multi-tenant:${DOLIBARR_VERSION:-20.0.0}
+    ports:
+      # Exposed to aaPanel Nginx on the host. mode: host binds directly on the
+      # node instead of going through the Swarm ingress mesh — this keeps the
+      # port off every other node in the swarm AND puts the traffic where
+      # DOCKER-USER rules apply, which is what makes the firewall rule in the
+      # header comment effective. Read that comment before deploying.
+      # (host_ip is not honoured by `docker stack deploy`, so binding to
+      # loopback only is not available here — the iptables rule is mandatory.)
+      - target: 80
+        published: ${DOLI_HOST_PORT:-8080}
+        protocol: tcp
+        mode: host
+    volumes:
+      # Absolute host path required in Swarm.
+      # Each tenant gets a subdirectory: <DOCUMENTS_HOST_PATH>/<tenant-slug>/
+      - ${DOCUMENTS_HOST_PATH:-/srv/dolibarr/documents}:/var/www/documents
+      # Shared volume for custom Dolibarr modules (all tenants on this node)
+      - dolibarr-custom:/var/www/html/custom
+    environment:
+      DOLI_DB_HOST:             "${DOLI_DB_HOST:-mariadb}"
+      DOLI_DB_HOST_PORT:        "${DOLI_DB_HOST_PORT:-3306}"
+      DOLI_DB_NAME:             "${DOLI_DB_NAME:-dolibarr}"
+      DOLI_DB_USER:             "${DOLI_DB_USER:-dolibarr}"
+      # Password is read from the Docker secret file at runtime, not from env.
+      DOLI_DB_PASSWORD_FILE:    "/run/secrets/doli_db_password"
+      DOLI_URL_ROOT:            "${DOLI_URL_ROOT:-https://dolibarr.example.com}"
+      DOLI_DATA_ROOT:           "/var/www/documents"
+      DOLI_INSTANCE_UNIQUE_ID:  "${DOLI_INSTANCE_UNIQUE_ID}"
+      DOLI_ADMIN_LOGIN:         "${DOLI_ADMIN_LOGIN:-admin}"
+      DOLI_ADMIN_PASSWORD_FILE: "/run/secrets/doli_admin_password"
+      DOLI_INIT_DEMO:           "0"
+      DOLI_INSTALL_AUTO:        "1"
+    secrets:
+      - doli_db_password
+      - doli_admin_password
+      # One entry per tenant, mounted at /run/secrets/<name>. The nginx site
+      # config references that path via X-Tenant-DB-Password-File.
+      # - client_acme_db_password
+    networks:
+      - doli-internal
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 3
+      update_config:
+        order: start-first
+        failure_action: rollback
+      rollback_config:
+        order: stop-first
+
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.4}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: "/run/secrets/mysql_root_password"
+      MYSQL_DATABASE:           "${DOLI_DB_NAME:-dolibarr}"
+      MYSQL_USER:               "${DOLI_DB_USER:-dolibarr}"
+      MYSQL_PASSWORD_FILE:      "/run/secrets/doli_db_password"
+    secrets:
+      - mysql_root_password
+      - doli_db_password
+    volumes:
+      # Named volume is node-local. The placement constraint below pins MariaDB
+      # to the labelled node so the data volume is always reachable.
+      - mariadb-data:/var/lib/mysql
+    networks:
+      - doli-internal
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 3
+      update_config:
+        order: stop-first   # DB must stop before the replacement starts
+        failure_action: rollback
+      rollback_config:
+        order: stop-first
+      placement:
+        constraints:
+          # Label the node before deploying:
+          #   docker node update --label-add role=db <node-hostname>
+          - node.labels.role == db
+
+networks:
+  # Only Dolibarr and MariaDB communicate here. MariaDB is not reachable from
+  # outside the stack. aaPanel Nginx reaches Dolibarr via the published port.
+  doli-internal:
+    driver: overlay
+    internal: true
+
+volumes:
+  dolibarr-custom:
+  mariadb-data:
+
+secrets:
+  doli_db_password:
+    external: true
+  doli_admin_password:
+    external: true
+  mysql_root_password:
+    external: true
+  # Declare each per-tenant secret here as well as on the service above.
+  # Create it first: printf 'pw' | docker secret create client_acme_db_password -
+  # client_acme_db_password:
+  #   external: true
